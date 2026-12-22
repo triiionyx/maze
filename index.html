@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Labyrinth</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+body{height:100vh;height:100dvh;display:flex;flex-direction:column;background:#c4c2bd;font-family:monospace;font-weight:bold;touch-action:none;overflow:hidden;max-width:520px;margin:0 auto}
+#bezel{flex:none;align-self:center;width:min(100vw - 16px,100dvh - 300px,504px);margin-top:8px;background:#53545e;padding:8px;border-radius:10px 10px 34px 10px}
+#hud{display:flex;justify-content:space-between;color:#e0f8d0;padding:0 4px 6px;font-size:13px}
+#screen{width:100%;aspect-ratio:1;position:relative;overflow:hidden;background:#f4f1e4}
+#world{position:absolute;top:0;left:0;transition:transform .1s linear}
+#world svg{display:block;fill:none;stroke-linecap:round;stroke-linejoin:round}
+#box{position:absolute;left:6px;right:6px;bottom:6px;background:#e0f8d0;color:#081820;border:4px double #081820;padding:10px;text-align:center;display:none;font-size:14px}
+#pad{margin-top:auto;display:flex;justify-content:space-between;align-items:center;padding:4px 14px}
+#dpad{display:grid;grid-template:repeat(3,56px)/repeat(3,56px)}
+button{font-size:18px;border:0;font:inherit;background:#222;color:#999;touch-action:none;cursor:pointer}
+button:active{filter:brightness(1.8)}
+[data-k=up]{grid-area:1/2;border-radius:7px 7px 0 0}
+[data-k=left]{grid-area:2/1;border-radius:7px 0 0 7px}
+[data-k=right]{grid-area:2/3;border-radius:0 7px 7px 0}
+[data-k=down]{grid-area:3/2;border-radius:0 0 7px 7px}
+#mid{grid-area:2/2;background:#222}
+#ab{display:flex;gap:14px;transform:rotate(-22deg)}
+#ab button{width:72px;height:72px;border-radius:50%;background:#9b2257;color:#fff;font-size:22px}
+#ab [data-k=b]{margin-top:22px}
+#sys{display:flex;justify-content:center;gap:22px;padding:4px 0 max(12px,env(safe-area-inset-bottom))}
+#sys button{background:#777;color:#222;border-radius:12px;padding:9px 20px;transform:rotate(-22deg);font-size:12px}
+</style>
+</head>
+<body>
+
+<div id="bezel">
+  <div id="hud"><span id="name"></span><span id="steps"></span></div>
+  <div id="screen"><div id="world"></div><div id="box"></div></div>
+</div>
+
+<div id="pad">
+  <div id="dpad">
+    <button data-k="up">▲</button><button data-k="left">◀</button><div id="mid"></div>
+    <button data-k="right">▶</button><button data-k="down">▼</button>
+  </div>
+  <div id="ab"><button data-k="b">B</button><button data-k="a">A</button></div>
+</div>
+<div id="sys"><button data-k="select">SELECT</button><button data-k="start">START</button></div>
+
+<!-- ===== LEVELS: later, move each template's contents into its own file ===== -->
+<template id="level1.html">
+  <div class="level" data-name="1: Mossy Halls" data-cols="37" data-rows="37"
+       data-seed="7" data-next="level2.html"></div>
+</template>
+
+<template id="level2.html">
+  <div class="level" data-name="2: Deep Warrens" data-cols="81" data-rows="81"
+       data-seed="42"></div>
+</template>
+
+<script>
+const $ = id => document.getElementById(id);
+const DIRS = {up:[0,-1], down:[0,1], left:[-1,0], right:[1,0]};
+const ZOOMS = [24, 16, 36];              // hall width in pixels
+
+let map, cols, rows, pos, exit, level, file, steps, mode, trail, zoom = 0;
+
+/* ---------- level loading ---------- */
+async function loadLevel(name) {
+  mode = 'load';
+  try {
+    let doc;
+    const inline = $(name);
+    if (inline) doc = inline.content;
+    else {
+      const res = await fetch(name);
+      if (!res.ok) throw new Error(res.status);
+      doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+    }
+    level = doc.querySelector('.level');
+    file = name;
+    build(level);
+  } catch (e) {
+    say('Could not load ' + name + '<br>START to retry');
+    mode = 'error'; file = name;
+  }
+}
+
+/* A level file may contain a hand drawn <pre> map (# wall, . floor,
+   S start, E exit). Without one, a maze is generated. */
+function generate(w, h, seed) {
+  const rnd = () => {                        // seeded, so levels never change
+    seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t ^= t + Math.imul(t ^ t >>> 7, 61 | t);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+  const g = Array.from({length:h}, () => Array(w).fill('#'));
+  const stack = [[1,1]]; g[1][1] = '.';
+  while (stack.length) {
+    const [x,y] = stack[stack.length-1];
+    const next = Object.values(DIRS).map(([dx,dy]) => [x+dx*2, y+dy*2, dx, dy])
+      .filter(([nx,ny]) => nx>0 && ny>0 && nx<w-1 && ny<h-1 && g[ny][nx]==='#');
+    if (!next.length) { stack.pop(); continue; }
+    const [nx,ny,dx,dy] = next[rnd()*next.length|0];
+    g[y+dy][x+dx] = g[ny][nx] = '.';
+    stack.push([nx,ny]);
+  }
+  g[1][1] = 'S';
+  // the way out is a gap in the outer wall, as far from the start as possible
+  const far = search(g, [1,1]).order
+    .filter(([x,y]) => x===1 || y===1 || x===w-2 || y===h-2).pop();
+  const [fx,fy] = far;
+  if (fx===w-2) g[fy][w-1] = 'E';
+  else if (fy===h-2) g[h-1][fx] = 'E';
+  else if (fx===1) g[fy][0] = 'E';
+  else g[0][fx] = 'E';
+  return g;
+}
+
+function search(g, from) {                   // breadth first search
+  const prev = {[from]: null}, order = [from];
+  for (let i=0; i<order.length; i++) {
+    const [x,y] = order[i];
+    for (const [dx,dy] of Object.values(DIRS)) {
+      const n = [x+dx, y+dy];
+      if (g[n[1]]?.[n[0]] && g[n[1]][n[0]]!=='#' && !(n in prev)) {
+        prev[n] = order[i]; order.push(n);
+      }
+    }
+  }
+  return {prev, order};
+}
+
+function build(el) {
+  const d = el.dataset, pre = el.querySelector('pre');
+  map = pre ? pre.textContent.trim().split('\n').map(r => [...r.trim()])
+            : generate(+d.cols, +d.rows, +d.seed);
+  rows = map.length; cols = map[0].length;
+  map.forEach((row,y) => row.forEach((c,x) => {
+    if (c==='S') pos = [x,y];
+    if (c==='E') exit = [x,y];
+  }));
+  trail = [pos];
+  steps = 0; mode = 'walk'; $('box').style.display = 'none';
+  $('name').textContent = d.name;
+  draw();
+}
+
+/* ---------- drawing ---------- */
+/* The map is a grid where odd positions are halls and even positions are
+   walls. Walls are drawn as thin lines, so tile n sits at n/2 hall widths. */
+const PAD = 8;
+const at = n => PAD + n/2 * ZOOMS[zoom];
+
+function draw() {                            // once per level or zoom change
+  let walls = '';
+  for (let y=0; y<rows; y++) for (let x=0; x<cols; x++) {
+    if (map[y][x]!=='#') continue;
+    if (map[y][x+1]==='#') walls += `M${at(x)} ${at(y)}H${at(x+1)}`;
+    if (map[y+1]?.[x]==='#') walls += `M${at(x)} ${at(y)}V${at(y+1)}`;
+  }
+  const w = at(cols-1)+PAD, h = at(rows-1)+PAD, s = ZOOMS[zoom];
+  $('world').innerHTML = `<svg width="${w}" height="${h}">
+    <path d="${walls}" stroke="#222" stroke-width="2"/>
+    <polyline id="trail" stroke="#d0345c" stroke-opacity=".35" stroke-width="2"/>
+    <text x="${at(exit[0])}" y="${at(exit[1])}" font-size="${s*.6}" text-anchor="middle" dominant-baseline="central">🚪</text>
+    <circle id="hero" r="${s*.28}" fill="#d0345c"/></svg>`;
+  render();
+}
+
+function render() {                          // move the player and camera
+  const view = $('screen').clientWidth;
+  const cam = (p, size) => size<=view ? (view-size)/2
+      : Math.min(0, Math.max(view-size, view/2-at(p)));
+  $('world').style.transform =
+    `translate(${cam(pos[0], at(cols-1)+PAD)}px,${cam(pos[1], at(rows-1)+PAD)}px)`;
+  $('hero').setAttribute('cx', at(pos[0]));
+  $('hero').setAttribute('cy', at(pos[1]));
+  $('trail').setAttribute('points', trail.map(p => at(p[0])+','+at(p[1])).join(' '));
+  $('steps').textContent = 'STEPS ' + steps;
+}
+
+function say(html) { $('box').innerHTML = html; $('box').style.display = 'block'; }
+function close() { $('box').style.display = 'none'; mode = 'walk'; }
+
+/* ---------- movement ---------- */
+function step(dx,dy) {
+  const near = map[pos[1]+dy]?.[pos[0]+dx];
+  if (!near || near==='#') return;
+  const k = near==='E' ? 1 : 2;              // the exit sits in the outer wall
+  const n = [pos[0]+dx*k, pos[1]+dy*k];
+  if (!map[n[1]]?.[n[0]] || map[n[1]][n[0]]==='#') return;
+  pos = n; steps++;
+  const back = trail[trail.length-2];        // backtracking erases the trail
+  if (back && back[0]===n[0] && back[1]===n[1]) trail.pop(); else trail.push(n);
+  render();
+  if (pos[0]===exit[0] && pos[1]===exit[1]) {
+    mode = 'clear';
+    say(level.dataset.next ? 'You found the way out!<br>Press A for the next level' : 'You escaped the labyrinth!<br>START to play again');
+  }
+}
+
+/* ---------- buttons ---------- */
+function press(k) {
+  if (mode==='load') return;
+  if (k==='select') { zoom = (zoom+1)%ZOOMS.length; draw(); return; }
+  if (mode==='walk') {
+    if (DIRS[k]) step(...DIRS[k]);
+    if (k==='start') { mode = 'pause'; say('PAUSED<br>A: resume &nbsp; B: restart level'); }
+  } else if (mode==='pause') {
+    if (k==='a' || k==='start') close();
+    if (k==='b') loadLevel(file);
+  } else if (mode==='clear') {
+    if (k==='a' && level.dataset.next) loadLevel(level.dataset.next);
+    if (k==='start' && !level.dataset.next) loadLevel('level1.html');
+  } else if (k==='start') loadLevel(file);    // load error
+}
+
+let hold, repeat;
+const release = () => { clearTimeout(hold); clearInterval(repeat); };
+document.querySelectorAll('button[data-k]').forEach(b => {
+  b.onpointerdown = e => {
+    e.preventDefault(); release();
+    const k = b.dataset.k;
+    press(k);
+    if (DIRS[k]) hold = setTimeout(() =>
+      repeat = setInterval(() => { if (mode==='walk') press(k); }, 130), 250);
+  };
+  b.onpointerup = b.onpointerleave = b.onpointercancel = release;
+});
+
+const KEYS = {ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right',
+              z:'b', x:'a', Enter:'start', Shift:'select'};
+addEventListener('keydown', e => { if (KEYS[e.key]) { e.preventDefault(); press(KEYS[e.key]); } });
+addEventListener('resize', () => map && render());
+
+loadLevel('level1.html');
+</script>
+</body>
+</html>
